@@ -4246,28 +4246,10 @@ async function pollSV113(){
   if(SV113_POLL_BUSY)return;
   SV113_POLL_BUSY=true;
   try{
-    /* ===== DSA R14 LOCAL NETWORK FETCH FIX =====
-       Keep the existing SV design/camera/replay logic unchanged.
-       For the real HTTPS GitHub deployment, request loopback access explicitly.
-       If Chrome does not expose targetAddressSpace, retry with normal CORS.
-    */
-    let r;
-    if(location.hostname==='127.0.0.1'&&location.port==='8770'){
-      r=await fetch(SV113_STATUS_URL,{cache:'no-store'});
-    }else{
-      try{
-        r=await fetch(SV113_STATUS_URL,{
-          cache:'no-store',
-          mode:'cors',
-          targetAddressSpace:'local'
-        });
-      }catch(firstErr){
-        r=await fetch(SV113_STATUS_URL,{
-          cache:'no-store',
-          mode:'cors'
-        });
-      }
-    }
+    const sensorFetchOpt=(location.hostname==='127.0.0.1'&&location.port==='8770')
+      ? {cache:'no-store'}
+      : {cache:'no-store',mode:'cors'};
+    const r=await fetch(SV113_STATUS_URL,sensorFetchOpt);
     if(!r.ok)throw new Error('HTTP '+r.status);
     const d=await r.json();
     BALL_SENSOR_CONNECTED=!!(d.bridge&&d.connected);
@@ -5419,7 +5401,7 @@ async function poll(){
   try{
     const d2FetchOpt=(location.hostname==='127.0.0.1'&&location.port==='8770')
       ? {cache:'no-store'}
-      : {cache:'no-store',mode:'cors',targetAddressSpace:'local'};
+      : {cache:'no-store',mode:'cors'};
     const r=await fetch(URL+'?t='+Date.now(),d2FetchOpt);
     if(!r.ok)throw new Error('HTTP '+r.status);
     const d=await r.json();
