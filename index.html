@@ -1053,7 +1053,7 @@ async function connectCam(side){
   };
 
   let stream;
-  try{stream=await navigator.mediaDevices.getUserMedia({video,audio:false})}
+  try{stream=await navigator.mediaDevices.getUserMedia({video:video,audio:false})}
   catch(e){
    // Do not silently fall back to another camera when a specific A/B device was selected.
    if(deviceId) throw e;
@@ -3894,7 +3894,9 @@ setTimeout(bind,300);
    Reads ONLY http://127.0.0.1:8765/status.
    Does not open/launch any browser or alter the bridge.
 */
-const SV113_STATUS_URL='http://127.0.0.1:8765/status';
+const SV113_STATUS_URL=(location.hostname==='127.0.0.1'&&location.port==='8770')
+  ? '/status'
+  : 'http://127.0.0.1:8765/status';
 /* ChatGPT 미리보기에서는 로컬 브리지 상태 확인을 실행하지 않습니다.
    실제 배포/로컬 실행에서는 기존 SENSOR BRIDGE 로직을 그대로 사용합니다. */
 const SV113_IS_PREVIEW=(()=>{
@@ -4244,7 +4246,28 @@ async function pollSV113(){
   if(SV113_POLL_BUSY)return;
   SV113_POLL_BUSY=true;
   try{
-    const r=await fetch(SV113_STATUS_URL,{cache:'no-store',mode:'cors',targetAddressSpace:'local'});
+    /* ===== DSA R14 LOCAL NETWORK FETCH FIX =====
+       Keep the existing SV design/camera/replay logic unchanged.
+       For the real HTTPS GitHub deployment, request loopback access explicitly.
+       If Chrome does not expose targetAddressSpace, retry with normal CORS.
+    */
+    let r;
+    if(location.hostname==='127.0.0.1'&&location.port==='8770'){
+      r=await fetch(SV113_STATUS_URL,{cache:'no-store'});
+    }else{
+      try{
+        r=await fetch(SV113_STATUS_URL,{
+          cache:'no-store',
+          mode:'cors',
+          targetAddressSpace:'local'
+        });
+      }catch(firstErr){
+        r=await fetch(SV113_STATUS_URL,{
+          cache:'no-store',
+          mode:'cors'
+        });
+      }
+    }
     if(!r.ok)throw new Error('HTTP '+r.status);
     const d=await r.json();
     BALL_SENSOR_CONNECTED=!!(d.bridge&&d.connected);
@@ -5169,7 +5192,9 @@ document.addEventListener('click',function(e){
 <script>
 /* ===== D2 LOCAL LAUNCH CLIENT · 8766 · RESTART/SEQ RESET SAFE ===== */
 (()=>{
-const URL='http://127.0.0.1:8766/launch';
+const URL=(location.hostname==='127.0.0.1'&&location.port==='8770')
+  ? '/launch'
+  : 'http://127.0.0.1:8766/launch';
 let busy=false,raf=0,history=[];
 let baselineReady=false,lastSeq=null,lastStamp=null,lastKey='';
 const W=858,H=258,TEE={x:70,y:230},AIM={x:748,y:64};
@@ -5200,6 +5225,39 @@ function project(pt,maxForward){
   const lat=n(pt.y)*Math.max(.72,2.25-1.1*p);
   const h=n(pt.z)*Math.max(.65,1.55-.55*p);
   return {x:gx+nx*lat,y:gy+ny*lat-h,gx:gx+nx*lat,gy:gy+ny*lat,z:n(pt.z)};
+}
+function drawAimGuide(ctx){
+  // 0m lateral reference: same TEE -> AIM axis used by the D2 projection.
+  // Overlay only; original aerial image remains untouched.
+  ctx.save();
+  ctx.globalAlpha=.78;
+  ctx.strokeStyle='rgba(255,255,255,.92)';
+  ctx.lineWidth=1.05;
+  ctx.setLineDash([6,6]);
+  ctx.lineCap='round';
+  ctx.shadowColor='rgba(0,0,0,.55)';
+  ctx.shadowBlur=1.5;
+  ctx.beginPath();
+  ctx.moveTo(TEE.x,TEE.y);
+  ctx.lineTo(AIM.x,AIM.y);
+  ctx.stroke();
+
+  // Small perpendicular center ticks at the 50m intervals.
+  ctx.setLineDash([]);
+  const dx=AIM.x-TEE.x,dy=AIM.y-TEE.y,len=Math.hypot(dx,dy)||1;
+  const nx=-dy/len,ny=dx/len;
+  [50,100,150,200,250,300].forEach(m=>{
+    const p=m/300;
+    const x=TEE.x+dx*p, y=TEE.y+dy*p;
+    const half=2.8;
+    ctx.globalAlpha=.62;
+    ctx.lineWidth=.85;
+    ctx.beginPath();
+    ctx.moveTo(x-nx*half,y-ny*half);
+    ctx.lineTo(x+nx*half,y+ny*half);
+    ctx.stroke();
+  });
+  ctx.restore();
 }
 function path2(ctx,pts,maxForward,alpha,width){
   if(!pts.length)return;
@@ -5291,6 +5349,7 @@ function render(result){
 
   function frame(now){
     ctx.clearRect(0,0,W,H);
+    drawAimGuide(ctx);
     const fades=[.18,.23,.30,.40,.52];
     old.forEach((h,i)=>path2(ctx,h.pts,h.maxForward,fades[Math.max(0,5-old.length+i)]*.55,1.05));
 
@@ -5306,13 +5365,44 @@ function render(result){
     path2(ctx,live,maxForward,1,1.55);
 
     const q=live[live.length-1],p=project(q,maxForward);
-    const alt=Math.max(0,p.z),a=Math.max(.12,.58-alt/70),r=Math.max(2.0,5.0-alt/28);
+    const alt=Math.max(0,p.z);
 
-    ctx.save();ctx.globalAlpha=a;ctx.fillStyle='#000';ctx.filter=`blur(${Math.min(4,alt/12)}px)`;
-    ctx.beginPath();ctx.ellipse(p.gx,p.gy,r*1.6,r,0,0,Math.PI*2);ctx.fill();ctx.restore();
+    // Ground shadow: follow the trajectory's ground projection (gx,gy).
+    // This makes altitude visible because the airborne ball separates from its shadow.
+    const shadowAlpha=Math.max(.24,.72-alt/70);
+    const shadowRX=Math.max(3.4,7.0-alt/18);
+    const shadowRY=Math.max(1.8,3.8-alt/32);
+    ctx.save();
+    ctx.globalAlpha=shadowAlpha;
+    ctx.fillStyle='rgba(0,0,0,.92)';
+    ctx.shadowColor='rgba(0,0,0,.78)';
+    ctx.shadowBlur=Math.min(5.5,1.5+alt/10);
+    ctx.beginPath();
+    ctx.ellipse(p.gx,p.gy,shadowRX,shadowRY,0,0,Math.PI*2);
+    ctx.fill();
+    ctx.restore();
 
-    ctx.save();ctx.fillStyle='#fff7ea';ctx.shadowColor='rgba(255,122,0,.95)';ctx.shadowBlur=9;
-    ctx.beginPath();ctx.arc(p.x,p.y,5.2,0,Math.PI*2);ctx.fill();ctx.restore();
+    // Moving ball: white core with a thin fluorescent-orange rim.
+    ctx.save();
+    ctx.fillStyle='#fff';
+    ctx.strokeStyle='rgba(255,132,0,.98)';
+    ctx.lineWidth=1.15;
+    ctx.shadowColor='rgba(255,118,0,.92)';
+    ctx.shadowBlur=7;
+    ctx.beginPath();
+    ctx.arc(p.x,p.y,5.0,0,Math.PI*2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.restore();
+
+    // Tiny highlight gives the ball a spherical appearance.
+    ctx.save();
+    ctx.globalAlpha=.9;
+    ctx.fillStyle='rgba(255,255,255,.98)';
+    ctx.beginPath();
+    ctx.arc(p.x-1.35,p.y-1.35,1.35,0,Math.PI*2);
+    ctx.fill();
+    ctx.restore();
 
     if(f<1)raf=requestAnimationFrame(frame);
     else{
@@ -5327,7 +5417,10 @@ async function poll(){
   if(busy)return;
   busy=true;
   try{
-    const r=await fetch(URL+'?t='+Date.now(),{cache:'no-store',mode:'cors',targetAddressSpace:'local'});
+    const d2FetchOpt=(location.hostname==='127.0.0.1'&&location.port==='8770')
+      ? {cache:'no-store'}
+      : {cache:'no-store',mode:'cors',targetAddressSpace:'local'};
+    const r=await fetch(URL+'?t='+Date.now(),d2FetchOpt);
     if(!r.ok)throw new Error('HTTP '+r.status);
     const d=await r.json();
     window.SV_D2_CONNECTED=true;
@@ -5372,6 +5465,15 @@ async function poll(){
   }
 }
 setInterval(poll,100);
+// Draw the 0m aiming reference immediately, before the first shot.
+try{
+  const aimCanvas=document.getElementById('d2FlightCanvas');
+  if(aimCanvas){
+    const aimCtx=aimCanvas.getContext('2d');
+    aimCtx.clearRect(0,0,W,H);
+    drawAimGuide(aimCtx);
+  }
+}catch(e){console.warn('[SV AIM GUIDE]',e);}
 setTimeout(poll,250);
 })();
 
