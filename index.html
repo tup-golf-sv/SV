@@ -30,6 +30,20 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;font-f
 #camASelect:disabled,#camBSelect:disabled{cursor:wait}
 #camSetupOpen{position:absolute;left:29px;top:169px;width:170px;height:27px;z-index:160;border:1px solid #477553;border-radius:6px;background:#122419;color:#e5f3e5;font-size:12px;font-weight:800;cursor:pointer}
 #camSetupSave:disabled{opacity:.45;cursor:not-allowed}
+#svCamRealStatus{position:absolute;left:29px;top:237px;width:170px;z-index:160;background:#07130b;border:1px solid #27412d;border-radius:5px;box-sizing:border-box;padding:2px 5px;color:#d8e8da;font:700 12px Arial,sans-serif}
+#svCamRealStatus>div{display:flex;align-items:center;gap:7px;height:32px;border-bottom:1px solid #24382a}
+#svCamRealStatus>div:last-child{border-bottom:0}
+#svCamRealStatus .lamp{width:9px;height:9px;border-radius:50%;background:#647069;flex-shrink:0}
+#svCamRealStatus .lamp[data-state="active"]{background:#70ed27}
+#svCamRealStatus .lamp[data-state="waiting"]{background:#e5a835}
+#svCamRealStatus .lamp[data-state="error"]{background:#f37272}
+#svCamRealStatus .caption{margin-left:auto;max-width:91px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#camSetup .actions{flex-wrap:wrap}
+#svCamSetupDiag{white-space:pre-wrap;overflow:auto;max-height:120px;color:#bdd5bf;font:11px/1.5 monospace;margin-top:10px}
+#camSetup .row select{min-width:0}
+/* Canvas preview bypasses a black browser video compositor in stable mode.
+   Capture, pose analysis, replay and storage continue to use the original video. */
+.svCompatLive{display:none;position:absolute;inset:0;width:100%;height:100%;z-index:4;pointer-events:none;background:#000}
 #autoA{left:29px;top:340px;width:80px;height:35px}
 #autoB{left:119px;top:340px;width:80px;height:35px}
 #rotA{left:30px;top:477px;width:79px;height:36px}
@@ -1035,6 +1049,29 @@ function syncReplayToBoth(sourceSide,blob){
 
 // SV CAMERA RECOVERY 20261223. Keep camera identity and A/B isolation.
 const svCamPending={A:null,B:null};
+const svCamLog={A:[],B:[]};
+let svCamMode='compat';
+try{if(localStorage.getItem('SV_CAM_PROFILE')==='quality')svCamMode='quality'}catch(e){}
+function svCamStatus(side,kind,label,detail=''){
+  const badge=document.getElementById('camState'+side);
+  if(badge){badge.textContent=label;badge.title=detail}
+  const light=document.getElementById('svCamLamp'+side),cap=document.getElementById('svCamLine'+side);
+  if(light)light.dataset.state=kind;
+  if(cap){cap.textContent=label;cap.title=detail}
+}
+function svCamNote(side,message){
+  svCamLog[side].push(message);if(svCamLog[side].length>12)svCamLog[side].shift();
+}
+function svCameraDiagnosticText(){
+  return ['SV PC 카메라 점검 R2 · '+new Date().toLocaleString('ko-KR'),
+    '모드: '+(svCamMode==='compat'?'안정 연결':'고화질 우선'),
+    ...['A','B'].map(side=>side+' : '+(document.getElementById('svCamLine'+side)?.textContent||'대기')+'\n'+(svCamLog[side].join('\n')||'연결 시도 없음'))].join('\n');
+}
+async function svCopyCameraDiagnostic(){
+  const result=svCameraDiagnosticText();
+  const out=document.getElementById('svCamSetupDiag');if(out)out.textContent=result;
+  try{await navigator.clipboard.writeText(result);toast('카메라 진단 결과 복사됨')}catch(e){if(out)out.textContent=result+'\n(위 내용을 화면 캡처해 보내주세요)'}
+}
 let svCamQueue=Promise.resolve();
 function svCamError(name,message){const e=new Error(message||name);e.name=name;return e}
 function svCameraMessage(e){
@@ -1049,6 +1086,7 @@ function svCameraMessage(e){
     NotReadableError:['장치 사용 중/오류','OBS 등 다른 카메라 사용 프로그램과 USB 연결을 확인하세요.'],
     AbortError:['장치 연결 중단','USB 연결을 확인 후 다시 연결해 주세요.'],
     VideoTimeout:['영상 수신 실패','카메라는 열렸으나 영상이 들어오지 않습니다. USB 연결 및 다른 프로그램 사용 여부를 확인하세요.'],
+    BlackFrame:['검은 영상','카메라가 검은 프레임만 보냅니다. 렌즈, 조명, USB 연결 및 다른 프로그램 사용 여부를 확인하세요.'],
     RecordingActive:['녹화 중','녹화를 종료한 뒤 카메라를 변경하세요.'],
     PermissionPending:['권한 확인 중','브라우저 카메라 허용 창을 확인하세요.']
   };
@@ -1056,8 +1094,8 @@ function svCameraMessage(e){
 }
 function svReportCameraError(side,error){
   const [label,detail]=svCameraMessage(error);
-  const badge=document.getElementById('camState'+side);
-  if(badge){badge.textContent=label;badge.title=detail}
+  svCamStatus(side,'error',label,detail);
+  svCamNote(side,'오류: '+(error?.name||'Error')+' · '+label);
   toast(side+' · '+label+' · '+detail);
   // Keep the explanation visible long enough to act on it.
   const t=document.getElementById('toast');if(t){clearTimeout(t._h);t._h=setTimeout(()=>t.style.display='none',6500)}
@@ -1070,25 +1108,96 @@ async function listVideoDevices(){
  try{return (await navigator.mediaDevices.enumerateDevices()).filter(d=>d.kind==='videoinput')}catch(e){return[]}
 }
 function svStopStream(stream){if(stream)stream.getTracks().forEach(t=>t.stop())}
-async function svAcquireCamera(deviceId){
- const modes=[
-   {width:{ideal:1920},height:{ideal:1080},aspectRatio:{ideal:16/9},frameRate:{ideal:60}},
-   {width:{ideal:1280},height:{ideal:720},frameRate:{ideal:30}},
-   {}
- ];
+// Test a real first video frame for every negotiated mode, not just getUserMedia.
+async function svAcquireCamera(deviceId,live,side,other){
+ const hd={width:{ideal:1280,max:1280},height:{ideal:720,max:720},frameRate:{ideal:30,max:30}};
+ const sd={width:{ideal:640,max:640},height:{ideal:480,max:480},frameRate:{ideal:30,max:30}};
+ const high={width:{ideal:1920},height:{ideal:1080},frameRate:{ideal:60}};
+ const modes=svCamMode==='quality'?[high,hd,sd,{}]:[hd,sd,{}];
  let error;
- for(const mode of modes){
+ for(let i=0;i<modes.length;i++){
+   const mode=modes[i];
+   const name=mode===high?'1080p/60':mode===hd?'720p/30':mode===sd?'480p/30':'기본';
    const video=deviceId?{...mode,deviceId:{exact:deviceId}}:Object.keys(mode).length?mode:true;
-   try{return await navigator.mediaDevices.getUserMedia({video,audio:false})}
-   catch(e){
-     error=e;
-     // Only retry format/device-start failures, never request permission repeatedly
-     // or relax a specifically selected deviceId into a different camera.
-     if(!['OverconstrainedError','NotReadableError','AbortError'].includes(e.name))throw e;
+   let media=null;
+   svCamNote(side,'시도: '+name);
+   svCamStatus(side,'waiting','연결 중',name+' 영상 수신 확인');
+   try{
+     media=await navigator.mediaDevices.getUserMedia({video,audio:false});
+     const track=media.getVideoTracks()[0];
+     if(!track||track.readyState==='ended')throw svCamError('VideoTimeout');
+     const actual=track.getSettings?.().deviceId||'';
+     if(actual&&actual===getTrackDeviceId(other))throw svCamError('DeviceInUse');
+     live.muted=true;live.autoplay=true;live.playsInline=true;
+     live.onloadedmetadata=null;
+     live.srcObject=media;
+     await svWaitForVideo(live);
+     if(track.readyState==='ended')throw svCamError('VideoTimeout');
+     const info=track.getSettings?.()||{};
+     const black=await svCheckBlackFrames(live);
+     svCamNote(side,(track.label||'카메라')+' · '+live.videoWidth+'×'+live.videoHeight+' · '+(Math.round(info.frameRate||0)||'?')+'fps'+(black?' · 검은 프레임':' · 영상 프레임 수신'));
+     if(black&&i<modes.length-1)throw svCamError('BlackFrame');
+     // A real dark room can be black: preserve the final stream, but report it.
+     return {media,black};
+   }catch(e){
+     if(media){svStopStream(media);if(live.srcObject===media)live.srcObject=null}
+     error=e;svCamNote(side,name+' 실패: '+(e.name||'Error'));
      if(e.name==='OverconstrainedError'&&e.constraint==='deviceId')throw svCamError('DeviceChanged');
+     if(!['OverconstrainedError','NotReadableError','AbortError','VideoTimeout','BlackFrame'].includes(e.name)&&!(e.name==='NotFoundError'&&!deviceId))throw e;
    }
  }
  throw error;
+}
+// Only nearly uniform black sampled pixels count. Sampling is local and the
+// pixels are discarded; dim rooms still get a live preview in the last mode.
+async function svCheckBlackFrames(live){
+  try{
+    const canvas=document.createElement('canvas');canvas.width=32;canvas.height=18;
+    const ctx=canvas.getContext('2d',{willReadFrequently:true});if(!ctx)return false;
+    for(let sample=0;sample<3;sample++){
+      await new Promise(resolve=>setTimeout(resolve,180));
+      if(live.readyState<2||!live.videoWidth)return false;
+      ctx.drawImage(live,0,0,32,18);
+      const pixels=ctx.getImageData(0,0,32,18).data;
+      let light=0,bright=0;
+      for(let i=0;i<pixels.length;i+=4){
+        const m=Math.max(pixels[i],pixels[i+1],pixels[i+2]);light+=m;if(m>12)bright++;
+      }
+      if(light/(pixels.length/4)>5||bright>pixels.length/400)return false;
+    }
+    return true;
+  }catch(e){return false}
+}
+// Local preview rendered from the same media stream, independent of the media
+// element compositor. Do not show it in replay or cover drawing/pose overlays.
+let svCompatPaintAt=0;
+function svCompatLiveLoop(now){
+ if(now-svCompatPaintAt>=1000/30){
+   svCompatPaintAt=now;
+   for(const side of ['A','B']){
+     const v=document.getElementById('live'+side),c=document.getElementById('svCompatLive'+side);
+     const m=document.getElementById('mode'+side);
+     if(!v||!c)continue;
+     const active=svCamMode==='compat'&&state[side].stream&&v.readyState>=2&&v.videoWidth&&v.videoHeight&&
+       m?.textContent.includes('LIVE')&&v.style.display!=='none'&&v.style.visibility!=='hidden';
+     if(!active){c.style.display='none';continue}
+     try{
+       const layer=document.getElementById('videoLayer'+side);
+       const w=layer.clientWidth,h=layer.clientHeight;
+       if(!w||!h)continue;
+       if(c.width!==w)c.width=w;if(c.height!==h)c.height=h;
+       const ctx=c.getContext('2d',{alpha:false});if(!ctx)continue;
+       const deg=((state[side].rotate||0)%360+360)%360;
+       const quarter=deg===90||deg===270;
+       const scale=Math.min((quarter?h:w)/v.videoWidth,(quarter?w:h)/v.videoHeight);
+       const dw=v.videoWidth*scale,dh=v.videoHeight*scale;
+       ctx.setTransform(1,0,0,1,0,0);ctx.fillStyle='#000';ctx.fillRect(0,0,w,h);
+       ctx.translate(w/2,h/2);ctx.rotate(deg*Math.PI/180);ctx.drawImage(v,-dw/2,-dh/2,dw,dh);
+       ctx.setTransform(1,0,0,1,0,0);c.style.display='block';
+     }catch(e){c.style.display='none'}
+   }
+ }
+ requestAnimationFrame(svCompatLiveLoop);
 }
 async function svWaitForVideo(live){
   let timer,listener,errorListener;
@@ -1114,41 +1223,35 @@ async function svWaitForVideo(live){
   }
 }
 async function svConnectCam(side){
- let stream=null, attached=false;
- const badge=document.getElementById('camState'+side);
+ let stream=null;
  const other=side==='A'?'B':'A';
  const live=document.getElementById('live'+side);
  try{
   svCheckMedia();
-  if(badge){badge.textContent='연결 중';badge.title='카메라 권한과 영상 수신을 확인하는 중'}
+  svCamStatus(side,'waiting','연결 중','카메라 권한과 영상 수신을 확인하는 중');
+  svCamLog[side]=[];
   const deviceId=await getSelectedDeviceId(side);
   if(deviceId&&deviceId===getTrackDeviceId(other))throw svCamError('DeviceInUse');
   const s=state[side];
   if(s.recorder&&s.recorder.state!=='inactive')throw svCamError('RecordingActive');
   if(s.stream)disconnectCam(side);
-  if(badge){badge.textContent='연결 중';badge.title='카메라 권한과 영상 수신을 확인하는 중'}
-  stream=await svAcquireCamera(deviceId);
+  // A pending replay must not keep the camera hidden after explicit reconnect.
+  s.sensorReplayHold=false;s.poseAutoReplay=false;
+  showLive(side);
+  const result=await svAcquireCamera(deviceId,live,side,other);
+  stream=result.media;
   const track=stream.getVideoTracks()[0];
-  if(!track||track.readyState==='ended')throw svCamError('VideoTimeout');
-  const actualId=track.getSettings?.().deviceId||'';
-  if(actualId&&actualId===getTrackDeviceId(other))throw svCamError('DeviceInUse');
-
-  live.muted=true;live.autoplay=true;live.playsInline=true;
-  live.onloadedmetadata=null;
-  live.srcObject=stream;
-  attached=true;
-  await svWaitForVideo(live);
-  if(track.readyState==='ended')throw svCamError('VideoTimeout');
   state[side].stream=stream;
   showLive(side);fitFullBody(side);
-  if(badge){badge.textContent='연결됨';badge.title=track.label||'카메라 영상 수신 정상'}
+  svCamStatus(side,result.black?'error':'active',result.black?'검은 영상':'연결됨',
+    (track.label||'카메라')+' · '+live.videoWidth+'×'+live.videoHeight);
   track.addEventListener('ended',()=>{
     if(state[side].stream!==stream)return;
     disconnectCam(side);svReportCameraError(side,svCamError('AbortError'));
   },{once:true});
   updateDeviceTags();
-  toast(side+' 카메라 독립 연결');
-  // Analysis is separate from camera startup; a failed model never blocks LIVE.
+  toast(side+(result.black?' · 검은 영상 · 카메라 설정에서 모드를 바꿔 보세요.':' 카메라 독립 연결'));
+  // Analysis is separate from camera startup.
   try{
     if(typeof ensureMotionPose==='function')await ensureMotionPose(side);
     if(side==='A'){
@@ -1158,9 +1261,9 @@ async function svConnectCam(side){
     }
     setMotionSignal();
   }catch(err){console.warn(side+' POSE AUTO START',err)}
-  return true;
+  return !result.black;
  }catch(e){
-  if(stream){svStopStream(stream);if(attached&&live.srcObject===stream)live.srcObject=null;
+  if(stream){svStopStream(stream);if(live.srcObject===stream)live.srcObject=null;
     if(state[side].stream===stream)state[side].stream=null;}
   svReportCameraError(side,e);
   return false;
@@ -1187,7 +1290,7 @@ function disconnectCam(side){
  if(side==='B'){vR7B.prev=null;vR7B.prevAt=0;vR7B.stableSince=0;vR7B.ready=false;}
  const live=document.getElementById('live'+side);
  if(live)live.srcObject=null;
- document.getElementById('camState'+side).textContent='대기';
+ svCamStatus(side,'idle','대기');
  setTimeout(()=>{try{setMotionSignal()}catch(e){}},0);
 }
 function rotate(side){
@@ -1487,8 +1590,14 @@ function showReplay(side,autoplay=false){
   }
 }
 function showLive(side){
- const r=document.getElementById('replay'+side);r.pause();r.style.display='none';
- document.getElementById('live'+side).style.display='block';
+ const r=document.getElementById('replay'+side),live=document.getElementById('live'+side);
+ if(r){try{r.pause()}catch(e){}r.style.removeProperty('display');r.style.setProperty('display','none')}
+ if(live){
+   // Replay paths set display:none!important, visibility:hidden and opacity:0.
+   // Explicitly remove all three, otherwise a connected stream may remain black.
+   live.style.removeProperty('display');live.style.setProperty('display','block');
+   live.style.visibility='visible';live.style.opacity='1';
+ }
  document.getElementById('mode'+side).textContent=side+' · LIVE'
 }
 function playPause(side){
@@ -1892,7 +2001,7 @@ async function refreshCameraSetup(){
    b.value=available.some(d=>d.deviceId===selectedDeviceB)?selectedDeviceB:(selectedDeviceB?'':getTrackDeviceId('B')||'');
    if(a.selectedIndex<0)a.value='';
    if(b.selectedIndex<0)b.value='';
-   help.textContent=available.length?'A/B 장치를 지정하고 저장한 뒤 해당 카메라 버튼을 누르세요. 기존 장치가 없어졌다면 다시 지정하세요.':'카메라가 감지되지 않았습니다. USB 연결 후 다시 여세요.';
+   help.textContent=available.length?'카메라 '+available.length+'대 감지 · A/B를 지정하고 [저장 후 A/B 연결]을 누르세요. 검은 화면이면 안정 연결을 선택하세요.':'카메라가 감지되지 않았습니다. USB 연결 후 다시 검색하세요.';
    save.disabled=!available.length;
    checkCamDuplicate();
  }catch(e){
@@ -1910,6 +2019,8 @@ function checkCamDuplicate(){
 }
 async function openCamSetup(){
  document.getElementById('camSetup').style.display='block';
+ document.getElementById('svCamMode').value=svCamMode;
+ document.getElementById('svCamSetupDiag').textContent=svCameraDiagnosticText();
  document.getElementById('selCamA').onchange=checkCamDuplicate;
  document.getElementById('selCamB').onchange=checkCamDuplicate;
  // Wait for any in-progress camera request rather than competing for hardware.
@@ -1919,15 +2030,24 @@ async function openCamSetup(){
  if(document.getElementById('camSetup').style.display==='block')await refreshCameraSetup();
 }
 function closeCamSetup(){document.getElementById('camSetup').style.display='none'}
-function saveCamSetup(){
+async function saveCamSetup(){
  if(document.getElementById('camSetupSave').disabled)return;
  const a=document.getElementById('selCamA').value,b=document.getElementById('selCamB').value;
  if(a&&a===b){checkCamDuplicate();return}
+ if(['A','B'].some(side=>state[side].recorder&&state[side].recorder.state!=='inactive')){
+   document.getElementById('camSetupHelp').textContent='녹화를 끝낸 후 카메라 설정을 변경하세요.';return;
+ }
  selectedDeviceA=a;selectedDeviceB=b;
- let saved=true;
- try{localStorage.setItem('SV_CAM_A',a);localStorage.setItem('SV_CAM_B',b)}catch(e){saved=false}
+ svCamMode=document.getElementById('svCamMode').value==='quality'?'quality':'compat';
+ try{localStorage.setItem('SV_CAM_A',a);localStorage.setItem('SV_CAM_B',b);localStorage.setItem('SV_CAM_PROFILE',svCamMode)}catch(e){}
  closeCamSetup();updateDeviceTags();
- toast(saved?'카메라 설정 저장 · A/B 버튼으로 연결':'이번 실행에만 설정 적용 · A/B 버튼으로 연결');
+ // A combined explicit reconnect frees both cameras before reopening; a direct
+ // A or B camera button still affects only its own channel.
+ for(const side of ['A','B'])if(state[side].stream)disconnectCam(side);
+ // Open A and B sequentially, reducing simultaneous USB startup contention.
+ const count=(await listVideoDevices()).filter(d=>d.deviceId).length;
+ if(a||count>1||!b)await connectCam('A');
+ if(b||count>1)await connectCam('B');
 }
 async function getSelectedDeviceId(side){
  const id=side==='A'?selectedDeviceA:selectedDeviceB;
@@ -1949,6 +2069,7 @@ async function getSelectedDeviceId(side){
 }
 addEventListener('DOMContentLoaded',()=>{
  fit();
+ requestAnimationFrame(svCompatLiveLoop);
  document.getElementById('volume')?.addEventListener('input',e=>setVolume(e.target.value));
  /* D2 V1: fake periodic trajectory disabled. */
  updateDeviceTags();
@@ -2041,16 +2162,24 @@ window.addEventListener('DOMContentLoaded',()=>{
 </div>
 
 
+  <div id="svCamRealStatus" aria-label="실제 카메라 연결 상태">
+    <div><span>A CAM</span><span id="svCamLampA" class="lamp" data-state="idle"></span><span id="svCamLineA" class="caption">대기</span></div>
+    <div><span>B CAM</span><span id="svCamLampB" class="lamp" data-state="idle"></span><span id="svCamLineB" class="caption">대기</span></div>
+  </div>
   <div id="camSetup">
     <div class="box">
       <h2>카메라 환경설정</h2>
       <div class="row"><label for="selCamA">A 카메라</label><select id="selCamA"></select></div>
       <div class="row"><label for="selCamB">B 카메라</label><select id="selCamB"></select></div>
+      <div class="row"><label for="svCamMode">영상 연결 모드</label><select id="svCamMode"><option value="compat">안정 연결 + 호환 화면 (720p/30 → 480p/30)</option><option value="quality">고화질 우선 (1080p/60)</option></select></div>
       <div id="camWarn" class="warn">A/B에는 서로 다른 카메라를 지정하세요. 같은 카메라를 동시에 열지 않습니다.</div>
       <div id="camSetupHelp" class="help" role="status">카메라 권한을 허용한 뒤 장치명이 표시됩니다.</div>
+      <pre id="svCamSetupDiag"></pre>
       <div class="actions">
+        <button type="button" onclick="svCopyCameraDiagnostic()">진단 결과 복사</button>
+        <button type="button" onclick="refreshCameraSetup()">다시 검색</button>
         <button onclick="closeCamSetup()">취소</button>
-        <button id="camSetupSave" class="ok" onclick="saveCamSetup()" disabled>저장</button>
+        <button id="camSetupSave" class="ok" onclick="saveCamSetup()" disabled>저장 후 A/B 연결</button>
       </div>
     </div>
   </div>
@@ -2059,12 +2188,14 @@ window.addEventListener('DOMContentLoaded',()=>{
   <div id="videoLayerA" class="videoLayer">
     <video id="liveA" autoplay playsinline muted></video>
     <video id="replayA" class="replay" playsinline></video>
+    <canvas id="svCompatLiveA" class="svCompatLive" aria-hidden="true"></canvas>
     <div id="modeA" class="modeBadge">A · LIVE</div><canvas id="poseA" class="poseCanvas"></canvas>
     <div id="camStateA" class="camState">대기</div><div id="deviceTagA" class="deviceTag">A · 장치 미지정</div><div id="bindStateA" class="bindState"></div>
   </div>
   <div id="videoLayerB" class="videoLayer">
     <video id="liveB" autoplay playsinline muted></video>
     <video id="replayB" class="replay" playsinline></video>
+    <canvas id="svCompatLiveB" class="svCompatLive" aria-hidden="true"></canvas>
     <div id="modeB" class="modeBadge">B · LIVE</div><canvas id="poseB" class="poseCanvas"></canvas>
     <div id="camStateB" class="camState">대기</div><div id="deviceTagB" class="deviceTag">B · 장치 미지정</div><div id="bindStateB" class="bindState"></div>
   </div>
