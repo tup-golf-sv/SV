@@ -25,6 +25,11 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;font-f
 /* left rail */
 #camASelect{left:29px;top:128px;width:80px;height:36px}
 #camBSelect{left:119px;top:128px;width:80px;height:36px}
+/* SV CAMERA RECOVERY 20261223 · original A/B layout retained */
+#camASelect,#camBSelect{z-index:160;pointer-events:auto}
+#camASelect:disabled,#camBSelect:disabled{cursor:wait}
+#camSetupOpen{position:absolute;left:29px;top:169px;width:170px;height:27px;z-index:160;border:1px solid #477553;border-radius:6px;background:#122419;color:#e5f3e5;font-size:12px;font-weight:800;cursor:pointer}
+#camSetupSave:disabled{opacity:.45;cursor:not-allowed}
 #autoA{left:29px;top:340px;width:80px;height:35px}
 #autoB{left:119px;top:340px;width:80px;height:35px}
 #rotA{left:30px;top:477px;width:79px;height:36px}
@@ -126,7 +131,7 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;font-f
 
 /* ===== V41 CAMERA BINDING PANEL ===== */
 #camSetup{
-  position:absolute;inset:0;z-index:40;display:none;
+  position:absolute;inset:0;z-index:1000;display:none;
   background:rgba(0,0,0,.72);backdrop-filter:blur(3px);
 }
 #camSetup .box{
@@ -1028,71 +1033,149 @@ function syncReplayToBoth(sourceSide,blob){
   return true;
 }
 
+// SV CAMERA RECOVERY 20261223. Keep camera identity and A/B isolation.
+const svCamPending={A:null,B:null};
+let svCamQueue=Promise.resolve();
+function svCamError(name,message){const e=new Error(message||name);e.name=name;return e}
+function svCameraMessage(e){
+  const name=e&&e.name||'Error';
+  const messages={
+    SecurityError:['보안 연결 필요','HTTPS 또는 localhost에서 SV를 여세요. 임베드 환경이면 SV를 새 탭에서 직접 여세요.'],
+    NotAllowedError:['권한 거부','주소창의 사이트 설정에서 카메라를 허용하고 다시 눌러 주세요. Windows 카메라 개인정보 설정도 확인하세요.'],
+    NotFoundError:['장치 없음','카메라 USB 연결을 확인하고 카메라 설정에서 장치를 다시 선택하세요.'],
+    DeviceChanged:['장치 재선택','기존에 저장한 카메라가 없습니다. 카메라 설정에서 해당 A/B 장치를 다시 선택하세요.'],
+    DeviceInUse:['A/B 중복','다른 쪽에 연결된 카메라입니다. A/B에 다른 장치를 지정하세요.'],
+    OverconstrainedError:['해상도 불가','카메라가 요청한 영상 모드를 지원하지 않습니다. 장치를 확인하세요.'],
+    NotReadableError:['장치 사용 중/오류','OBS 등 다른 카메라 사용 프로그램과 USB 연결을 확인하세요.'],
+    AbortError:['장치 연결 중단','USB 연결을 확인 후 다시 연결해 주세요.'],
+    VideoTimeout:['영상 수신 실패','카메라는 열렸으나 영상이 들어오지 않습니다. USB 연결 및 다른 프로그램 사용 여부를 확인하세요.'],
+    RecordingActive:['녹화 중','녹화를 종료한 뒤 카메라를 변경하세요.'],
+    PermissionPending:['권한 확인 중','브라우저 카메라 허용 창을 확인하세요.']
+  };
+  return messages[name]||['연결 실패','카메라 설정 및 브라우저 권한을 확인하세요. ('+name+')'];
+}
+function svReportCameraError(side,error){
+  const [label,detail]=svCameraMessage(error);
+  const badge=document.getElementById('camState'+side);
+  if(badge){badge.textContent=label;badge.title=detail}
+  toast(side+' · '+label+' · '+detail);
+  // Keep the explanation visible long enough to act on it.
+  const t=document.getElementById('toast');if(t){clearTimeout(t._h);t._h=setTimeout(()=>t.style.display='none',6500)}
+  console.warn('SV CAMERA',side,error&&error.name,error&&error.message);
+}
+function svCheckMedia(){
+  if(!window.isSecureContext||!navigator.mediaDevices?.getUserMedia)throw svCamError('SecurityError');
+}
 async function listVideoDevices(){
  try{return (await navigator.mediaDevices.enumerateDevices()).filter(d=>d.kind==='videoinput')}catch(e){return[]}
 }
-async function connectCam(side){
- try{
-  if(!navigator.mediaDevices?.getUserMedia){toast('카메라 사용을 지원하지 않습니다.');return}
-
-  // Only touch the requested side. The opposite side is never stopped, reused, mirrored or changed.
-  if(state[side].stream) disconnectCam(side);
-
-  const deviceId=await getSelectedDeviceId(side);
-  const video=deviceId?{
-   deviceId:{exact:deviceId},
-   width:{ideal:1920,min:1280},
-   height:{ideal:1080,min:720},
-   aspectRatio:{ideal:16/9},
-   frameRate:{ideal:60}
-  }:{
-   width:{ideal:1920,min:1280},
-   height:{ideal:1080,min:720},
-   aspectRatio:{ideal:16/9},
-   frameRate:{ideal:60}
-  };
-
-  let stream;
-  try{stream=await navigator.mediaDevices.getUserMedia({video:video,audio:false})}
-  catch(e){
-   // Do not silently fall back to another camera when a specific A/B device was selected.
-   if(deviceId) throw e;
-   stream=await navigator.mediaDevices.getUserMedia({video:true,audio:false});
+function svStopStream(stream){if(stream)stream.getTracks().forEach(t=>t.stop())}
+async function svAcquireCamera(deviceId){
+ const modes=[
+   {width:{ideal:1920},height:{ideal:1080},aspectRatio:{ideal:16/9},frameRate:{ideal:60}},
+   {width:{ideal:1280},height:{ideal:720},frameRate:{ideal:30}},
+   {}
+ ];
+ let error;
+ for(const mode of modes){
+   const video=deviceId?{...mode,deviceId:{exact:deviceId}}:Object.keys(mode).length?mode:true;
+   try{return await navigator.mediaDevices.getUserMedia({video,audio:false})}
+   catch(e){
+     error=e;
+     // Only retry format/device-start failures, never request permission repeatedly
+     // or relax a specifically selected deviceId into a different camera.
+     if(!['OverconstrainedError','NotReadableError','AbortError'].includes(e.name))throw e;
+     if(e.name==='OverconstrainedError'&&e.constraint==='deviceId')throw svCamError('DeviceChanged');
+   }
+ }
+ throw error;
+}
+async function svWaitForVideo(live){
+  let timer,listener,errorListener;
+  try{
+    await Promise.race([
+      Promise.all([
+        Promise.resolve(live.play()),
+        new Promise((resolve,reject)=>{
+          if(live.readyState>=2&&live.videoWidth&&live.videoHeight){resolve();return}
+          listener=()=>{if(live.readyState>=2&&live.videoWidth&&live.videoHeight)resolve()};
+          errorListener=()=>reject(svCamError('VideoTimeout'));
+          live.addEventListener('loadeddata',listener);
+          live.addEventListener('playing',listener);
+          live.addEventListener('error',errorListener);
+        })
+      ]),
+      new Promise((_,reject)=>{timer=setTimeout(()=>reject(svCamError('VideoTimeout')),12000)})
+    ]);
+  }finally{
+    clearTimeout(timer);
+    if(listener){live.removeEventListener('loadeddata',listener);live.removeEventListener('playing',listener)}
+    if(errorListener)live.removeEventListener('error',errorListener);
   }
+}
+async function svConnectCam(side){
+ let stream=null, attached=false;
+ const badge=document.getElementById('camState'+side);
+ const other=side==='A'?'B':'A';
+ const live=document.getElementById('live'+side);
+ try{
+  svCheckMedia();
+  if(badge){badge.textContent='연결 중';badge.title='카메라 권한과 영상 수신을 확인하는 중'}
+  const deviceId=await getSelectedDeviceId(side);
+  if(deviceId&&deviceId===getTrackDeviceId(other))throw svCamError('DeviceInUse');
+  const s=state[side];
+  if(s.recorder&&s.recorder.state!=='inactive')throw svCamError('RecordingActive');
+  if(s.stream)disconnectCam(side);
+  if(badge){badge.textContent='연결 중';badge.title='카메라 권한과 영상 수신을 확인하는 중'}
+  stream=await svAcquireCamera(deviceId);
+  const track=stream.getVideoTracks()[0];
+  if(!track||track.readyState==='ended')throw svCamError('VideoTimeout');
+  const actualId=track.getSettings?.().deviceId||'';
+  if(actualId&&actualId===getTrackDeviceId(other))throw svCamError('DeviceInUse');
 
-  state[side].stream=stream;
-  const live=document.getElementById('live'+side);
+  live.muted=true;live.autoplay=true;live.playsInline=true;
+  live.onloadedmetadata=null;
   live.srcObject=stream;
-  live.style.display='block';
-  live.onloadedmetadata=async()=>{
-   fitFullBody(side);
-   try{await live.play().catch(()=>{})}catch(e){}
-   // R7: motion detection follows the connected camera count, not the joint-overlay switch.
-   // A only -> A detection, B only -> B detection, A+B -> both detection engines.
-   try{
+  attached=true;
+  await svWaitForVideo(live);
+  if(track.readyState==='ended')throw svCamError('VideoTimeout');
+  state[side].stream=stream;
+  showLive(side);fitFullBody(side);
+  if(badge){badge.textContent='연결됨';badge.title=track.label||'카메라 영상 수신 정상'}
+  track.addEventListener('ended',()=>{
+    if(state[side].stream!==stream)return;
+    disconnectCam(side);svReportCameraError(side,svCamError('AbortError'));
+  },{once:true});
+  updateDeviceTags();
+  toast(side+' 카메라 독립 연결');
+  // Analysis is separate from camera startup; a failed model never blocks LIVE.
+  try{
     if(typeof ensureMotionPose==='function')await ensureMotionPose(side);
     if(side==='A'){
       jointVisible.A=true;
-      const pc=document.getElementById('poseA'); if(pc)pc.style.display='block';
+      const pc=document.getElementById('poseA');if(pc)pc.style.display='block';
       updateJointButtons('A',true);
     }
     setMotionSignal();
-   }catch(err){console.warn(side+' POSE AUTO START',err)}
-  };
-
-  document.getElementById('replay'+side).style.display='none';
-  document.getElementById('mode'+side).textContent=side+' · LIVE';
-  document.getElementById('camState'+side).textContent='연결됨';
-  const track=stream.getVideoTracks()[0];
-  const tag=document.getElementById('deviceTag'+side);
-  if(tag) tag.textContent=shortDeviceName(track?.label||'카메라',side);
-  updateDeviceTags();
-  toast(side+' 카메라 독립 연결');
+  }catch(err){console.warn(side+' POSE AUTO START',err)}
+  return true;
  }catch(e){
-  console.error(e);
-  document.getElementById('camState'+side).textContent='연결 실패';
-  toast(side+' 카메라 연결 실패');
+  if(stream){svStopStream(stream);if(attached&&live.srcObject===stream)live.srcObject=null;
+    if(state[side].stream===stream)state[side].stream=null;}
+  svReportCameraError(side,e);
+  return false;
  }
+}
+function connectCam(side){
+ if(!state[side])return Promise.resolve(false);
+ if(svCamPending[side])return svCamPending[side];
+ const button=document.getElementById('cam'+side+'Select');
+ if(button)button.disabled=true;
+ // Serialize acquisition. A and B remain independent after opening.
+ const job=svCamQueue.then(()=>svConnectCam(side));
+ svCamQueue=job.catch(()=>{});
+ svCamPending[side]=job.finally(()=>{svCamPending[side]=null;if(button)button.disabled=false});
+ return svCamPending[side];
 }
 function disconnectCam(side){
  const s=state[side];
@@ -1759,8 +1842,9 @@ function addSimulation(){
 function startSimulation(){addSimulation();simTimer=setInterval(addSimulation,4300)}
 
 
-let selectedDeviceA = localStorage.getItem('SV_CAM_A') || '';
-let selectedDeviceB = localStorage.getItem('SV_CAM_B') || '';
+function svReadCamId(side){try{return localStorage.getItem('SV_CAM_'+side)||''}catch(e){return ''}}
+let selectedDeviceA=svReadCamId('A');
+let selectedDeviceB=svReadCamId('B');
 
 
 function shortDeviceName(label, side){
@@ -1773,82 +1857,96 @@ async function updateDeviceTags(){
     const map=new Map(devices.map(d=>[d.deviceId,d.label||'카메라']));
     const a=document.getElementById('deviceTagA');
     const b=document.getElementById('deviceTagB');
-    if(a) a.textContent=shortDeviceName(map.get(selectedDeviceA)||'장치 미지정','A');
-    if(b) b.textContent=shortDeviceName(map.get(selectedDeviceB)||'장치 미지정','B');
+    const label=side=>state[side].stream?.getVideoTracks()[0]?.label||map.get(side==='A'?selectedDeviceA:selectedDeviceB)||'장치 미지정';
+    if(a) a.textContent=shortDeviceName(label('A'),'A');
+    if(b) b.textContent=shortDeviceName(label('B'),'B');
     const same=selectedDeviceA && selectedDeviceB && selectedDeviceA===selectedDeviceB;
     if(a)a.classList.toggle('same',!!same);
     if(b)b.classList.toggle('same',!!same);
   }catch(e){}
 }
 
-async function ensureCameraPermission(){
-  try{
-    const s=await navigator.mediaDevices.getUserMedia({video:true,audio:false});
-    s.getTracks().forEach(t=>t.stop());
-    return true;
-  }catch(e){
-    console.error(e);
-    toast('카메라 권한을 허용해 주세요.');
-    return false;
-  }
-}
-
 async function refreshCameraSetup(){
-  const ok=await ensureCameraPermission();
-  if(!ok)return;
-  const devices=await listVideoDevices();
-  const a=document.getElementById('selCamA');
-  const b=document.getElementById('selCamB');
-  a.innerHTML=''; b.innerHTML='';
-  devices.forEach((d,i)=>{
-    const name=d.label || `카메라 ${i+1}`;
-    a.add(new Option(name,d.deviceId));
-    b.add(new Option(name,d.deviceId));
-  });
-  if(selectedDeviceA && [...a.options].some(o=>o.value===selectedDeviceA)) a.value=selectedDeviceA;
-  else if(a.options.length) a.selectedIndex=0;
-  if(selectedDeviceB && [...b.options].some(o=>o.value===selectedDeviceB)) b.value=selectedDeviceB;
-  else if(b.options.length>1) b.selectedIndex=1;
-  else if(b.options.length) b.selectedIndex=0;
-  checkCamDuplicate();
+ const a=document.getElementById('selCamA'),b=document.getElementById('selCamB');
+ const help=document.getElementById('camSetupHelp'),save=document.getElementById('camSetupSave');
+ save.disabled=true;
+ a.innerHTML='';b.innerHTML='';
+ help.textContent='카메라 장치와 권한을 확인 중입니다…';
+ try{
+   svCheckMedia();
+   let devices=await listVideoDevices();
+   // An existing live camera already grants permission. Do not open a second
+   // throwaway stream while OBS or the other SV camera may be using it.
+   if(!devices.some(d=>d.deviceId&&d.label)&&!state.A.stream&&!state.B.stream){
+     const probe=await navigator.mediaDevices.getUserMedia({video:true,audio:false});
+     try{devices=await listVideoDevices()}finally{svStopStream(probe)}
+   }
+   a.innerHTML='';b.innerHTML='';
+   a.add(new Option('자동 선택',''));b.add(new Option('자동 선택',''));
+   const available=devices.filter(d=>d.deviceId);
+   available.forEach((d,i)=>{
+     const name=d.label||'카메라 '+(i+1);
+     a.add(new Option(name,d.deviceId));b.add(new Option(name,d.deviceId));
+   });
+   a.value=available.some(d=>d.deviceId===selectedDeviceA)?selectedDeviceA:(selectedDeviceA?'':getTrackDeviceId('A')||'');
+   b.value=available.some(d=>d.deviceId===selectedDeviceB)?selectedDeviceB:(selectedDeviceB?'':getTrackDeviceId('B')||'');
+   if(a.selectedIndex<0)a.value='';
+   if(b.selectedIndex<0)b.value='';
+   help.textContent=available.length?'A/B 장치를 지정하고 저장한 뒤 해당 카메라 버튼을 누르세요. 기존 장치가 없어졌다면 다시 지정하세요.':'카메라가 감지되지 않았습니다. USB 연결 후 다시 여세요.';
+   save.disabled=!available.length;
+   checkCamDuplicate();
+ }catch(e){
+   const [label,detail]=svCameraMessage(e);
+   help.textContent=label+' · '+detail;
+   console.warn('SV CAMERA SETUP',e);
+ }
 }
-
 function checkCamDuplicate(){
-  const a=document.getElementById('selCamA');
-  const b=document.getElementById('selCamB');
-  const warn=document.getElementById('camWarn');
-  warn.style.display=(a.value && b.value && a.value===b.value)?'block':'none';
+ const a=document.getElementById('selCamA'),b=document.getElementById('selCamB');
+ const warn=document.getElementById('camWarn');
+ const duplicate=!!(a.value&&b.value&&a.value===b.value);
+ warn.style.display=duplicate?'block':'none';
+ document.getElementById('camSetupSave').disabled=duplicate||a.options.length<=1||b.options.length<=1;
 }
-
 async function openCamSetup(){
-  document.getElementById('camSetup').style.display='block';
-  await refreshCameraSetup();
-  document.getElementById('selCamA').onchange=checkCamDuplicate;
-  document.getElementById('selCamB').onchange=checkCamDuplicate;
+ document.getElementById('camSetup').style.display='block';
+ document.getElementById('selCamA').onchange=checkCamDuplicate;
+ document.getElementById('selCamB').onchange=checkCamDuplicate;
+ // Wait for any in-progress camera request rather than competing for hardware.
+ document.getElementById('camSetupSave').disabled=true;
+ document.getElementById('camSetupHelp').textContent='장치 확인 중 · 브라우저에 카메라 허용 창이 있으면 허용하세요.';
+ await svCamQueue;
+ if(document.getElementById('camSetup').style.display==='block')await refreshCameraSetup();
 }
 function closeCamSetup(){document.getElementById('camSetup').style.display='none'}
-
 function saveCamSetup(){
-  const a=document.getElementById('selCamA').value;
-  const b=document.getElementById('selCamB').value;
-  selectedDeviceA=a; selectedDeviceB=b;
-  localStorage.setItem('SV_CAM_A',a);
-  localStorage.setItem('SV_CAM_B',b);
-  closeCamSetup();
-  updateDeviceTags();
-  toast('A/B 독립 카메라 설정 저장');
+ if(document.getElementById('camSetupSave').disabled)return;
+ const a=document.getElementById('selCamA').value,b=document.getElementById('selCamB').value;
+ if(a&&a===b){checkCamDuplicate();return}
+ selectedDeviceA=a;selectedDeviceB=b;
+ let saved=true;
+ try{localStorage.setItem('SV_CAM_A',a);localStorage.setItem('SV_CAM_B',b)}catch(e){saved=false}
+ closeCamSetup();updateDeviceTags();
+ toast(saved?'카메라 설정 저장 · A/B 버튼으로 연결':'이번 실행에만 설정 적용 · A/B 버튼으로 연결');
 }
-
 async function getSelectedDeviceId(side){
-  let id=side==='A'?selectedDeviceA:selectedDeviceB;
-  if(id)return id;
-  const devices=await listVideoDevices();
-  if(!devices.length)return '';
-  if(side==='A') id=devices[0]?.deviceId||'';
-  else id=devices[1]?.deviceId||devices[0]?.deviceId||'';
-  return id;
+ const id=side==='A'?selectedDeviceA:selectedDeviceB;
+ const other=side==='A'?'B':'A';
+ const otherId=getTrackDeviceId(other);
+ const otherSelection=other==='A'?selectedDeviceA:selectedDeviceB;
+ const devices=(await listVideoDevices()).filter(d=>d.deviceId);
+ if(id){
+   if(devices.length&&devices.every(d=>d.deviceId!==id))throw svCamError('DeviceChanged');
+   return id;
+ }
+ // Only automatic mode can select another device. Do not select one assigned
+ // to the other channel or currently opened by it.
+ const order=side==='B'&&devices.length>1?[devices[1],...devices.filter((_,i)=>i!==1)]:devices;
+ const candidate=order.find(d=>d.deviceId!==otherId&&d.deviceId!==otherSelection);
+ if(candidate)return candidate.deviceId;
+ if(otherId||otherSelection||state[other].stream)throw svCamError('DeviceInUse');
+ return '';
 }
-
 addEventListener('DOMContentLoaded',()=>{
  fit();
  document.getElementById('volume')?.addEventListener('input',e=>setVolume(e.target.value));
@@ -1948,11 +2046,11 @@ window.addEventListener('DOMContentLoaded',()=>{
       <h2>카메라 환경설정</h2>
       <div class="row"><label for="selCamA">A 카메라</label><select id="selCamA"></select></div>
       <div class="row"><label for="selCamB">B 카메라</label><select id="selCamB"></select></div>
-      <div id="camWarn" class="warn">1카메라 A/B 동기화 모드 · 같은 화면을 동시에 사용합니다.</div>
-      <div class="help">카메라 권한을 허용한 뒤 장치명이 표시됩니다. 한 번 저장하면 이 PC에서는 선택값을 기억합니다.</div>
+      <div id="camWarn" class="warn">A/B에는 서로 다른 카메라를 지정하세요. 같은 카메라를 동시에 열지 않습니다.</div>
+      <div id="camSetupHelp" class="help" role="status">카메라 권한을 허용한 뒤 장치명이 표시됩니다.</div>
       <div class="actions">
         <button onclick="closeCamSetup()">취소</button>
-        <button class="ok" onclick="saveCamSetup()">저장</button>
+        <button id="camSetupSave" class="ok" onclick="saveCamSetup()" disabled>저장</button>
       </div>
     </div>
   </div>
@@ -2005,6 +2103,7 @@ window.addEventListener('DOMContentLoaded',()=>{
 <button id="settings" class="hit" onclick="openTSStandalone()" aria-label="TS 분석"></button>
   <button id="camASelect" class="hit" onclick="connectCam('A')" aria-label="카메라 A"></button>
   <button id="camBSelect" class="hit" onclick="connectCam('B')" aria-label="카메라 B"></button>
+  <button id="camSetupOpen" type="button" onclick="openCamSetup()">카메라 설정</button>
 <button id="autoOn" class="sv95-auto-master sv95-auto-off" onclick="toggleAutoBothSV95()" aria-label="A/B 자동촬영">자동촬영 OFF</button>
 <button id="manualRecBtn" type="button" onclick="manualRecStart()" aria-label="A/B 수동녹화">● 수동 REC</button>
 <button id="manualStopBtn" type="button" onclick="manualRecStop()" aria-label="A/B 수동녹화 종료">■ 녹화종료</button>
