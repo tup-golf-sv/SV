@@ -3569,7 +3569,7 @@ let svShotSequence=0;
 const SV_SHOT_VISIBLE_ROWS=6;
 
 function sv96Number(v){
-  if(v===null||v===undefined||v==='')return null;
+  if(typeof v!=='number' && (typeof v!=='string' || !v.trim()))return null;
   const n=Number(v);
   return Number.isFinite(n) ? n : null;
 }
@@ -3577,7 +3577,7 @@ function sv96PickDistance(obj,keys){
   if(!obj)return null;
   for(const k of keys){
     const n=sv96Number(obj[k]);
-    if(n!==null)return n;
+    if(n!==null && n>=0)return n;
   }
   if(obj.payload && obj.payload!==obj)return sv96PickDistance(obj.payload,keys);
   return null;
@@ -5411,32 +5411,35 @@ let busy=false,raf=0,history=[];
 let baselineReady=false,lastSeq=null,lastStamp=null,lastKey='';
 const W=858,H=258,TEE={x:70,y:230},AIM={x:748,y:64};
 
-function n(v,d=0){v=Number(v);return Number.isFinite(v)?v:d}
-function finite(v){v=Number(v);return Number.isFinite(v)?v:null}
+const GUIDE_METRES=300;
+const dx=AIM.x-TEE.x, dy=AIM.y-TEE.y, axisLength=Math.hypot(dx,dy);
+const finite=sv96Number;
+
 function setText(id,text){const el=document.getElementById(id);if(el)el.textContent=text}
-function lr(v,digits=1){
-  v=n(v);
-  if(Math.abs(v)<0.05)return 'C';
-  return (v<0?'L':'R')+Math.abs(v).toFixed(digits);
+function nonNegative(v){
+  const value=finite(v);
+  return value!==null && value>=0 ? value : null;
 }
-function spinLR(v){
-  v=n(v);
-  if(Math.abs(v)<0.5)return '0';
-  return (v<0?'L':'R')+Math.abs(v).toFixed(0);
+function decimal(value,digits=1){
+  return value===null?'--':value.toFixed(digits);
+}
+function lr(value,digits=1){
+  if(value===null)return '--';
+  if(Math.abs(value)<.5*Math.pow(10,-digits))return digits===0?'0':'C';
+  return (value<0?'L':'R')+Math.abs(value).toFixed(digits);
 }
 function shotKey(d){
-  const ts=finite(d.timestamp), seq=finite(d.seq);
+  const ts=finite(d.timestamp);
   if(ts!==null)return 'T:'+ts;
-  return 'S:'+String(seq===null?'':seq)+'|'+n(d.ballSpeed).toFixed(3)+'|'+n(d.launch).toFixed(3)+'|'+n(d.total).toFixed(3);
+  return JSON.stringify([d.seq,d.ballSpeed,d.launch,d.direction,d.carry,d.total].map(finite));
 }
-function project(pt,maxForward){
-  const p=Math.max(0,Math.min(1,n(pt.x)/Math.max(1,maxForward)));
-  const gx=TEE.x+(AIM.x-TEE.x)*p, gy=TEE.y+(AIM.y-TEE.y)*p;
-  const dx=AIM.x-TEE.x,dy=AIM.y-TEE.y,len=Math.hypot(dx,dy)||1;
-  const nx=-dy/len,ny=dx/len;
-  const lat=n(pt.y)*Math.max(.72,2.25-1.1*p);
-  const h=n(pt.z)*Math.max(.65,1.55-.55*p);
-  return {x:gx+nx*lat,y:gy+ny*lat-h,gx:gx+nx*lat,gy:gy+ny*lat,z:n(pt.z)};
+function project(pt){
+  // The tick marks, old traces and current ball all use the same course coordinates.
+  const p=pt.x/GUIDE_METRES;
+  const lat=pt.y*Math.max(.72,2.25-1.1*p);
+  const gx=TEE.x+dx*p-dy/axisLength*lat, gy=TEE.y+dy*p+dx/axisLength*lat;
+  const height=pt.z*Math.max(.65,1.55-.55*p);
+  return {x:gx,y:gy-height,gx,gy,z:pt.z};
 }
 function drawAimGuide(ctx){
   // 0m lateral reference: same TEE -> AIM axis used by the D2 projection.
@@ -5459,8 +5462,7 @@ function drawAimGuide(ctx){
   const dx=AIM.x-TEE.x,dy=AIM.y-TEE.y,len=Math.hypot(dx,dy)||1;
   const nx=-dy/len,ny=dx/len;
   [50,100,150,200,250,300].forEach(m=>{
-    const p=m/300;
-    const x=TEE.x+dx*p, y=TEE.y+dy*p;
+    const {x,y}=project({x:m,y:0,z:0});
     const half=2.8;
     ctx.globalAlpha=.62;
     ctx.lineWidth=.85;
@@ -5471,31 +5473,80 @@ function drawAimGuide(ctx){
   });
   ctx.restore();
 }
-function path2(ctx,pts,maxForward,alpha,width){
-  if(!pts.length)return;
-  const projected=pts.map(q=>project(q,maxForward));
+function flightTrace(result){
+  if(!Array.isArray(result.trajectory))return null;
+  const pts=[];
+  for(const sample of result.trajectory){
+    if(!sample)return null;
+    const t=nonNegative(sample.t), x=finite(sample.x), y=finite(sample.y), z=nonNegative(sample.z);
+    if([t,x,y,z].includes(null) || (pts.length && t<=pts[pts.length-1].t))return null;
+    pts.push({t,x,y,z});
+  }
+  if(pts.length<2)return null;
+  if(pts[0].t>0)pts.unshift({t:0,x:0,y:0,z:0});
+
+  const landing=nonNegative(result.flightTime);
+  const carry=nonNegative(result.carry), side=finite(result.side);
+  let landingIndex=-1;
+  if(landing!==null && landing>0){
+    const next=pts.findIndex(pt=>pt.t>=landing);
+    if(next>=0 && pts[next].t===landing && pts[next].z===0){
+      landingIndex=next;
+    }else if(result.source==='D2-DISTANCE-ONLY-CAL' && carry!==null && side!==null){
+      // D2 samples at intervals. Its exact carry point can fall between samples.
+      const insert=next<0?pts.length:next;
+      const prev=pts[insert-1], after=pts[insert];
+      if(prev && prev.t<landing && prev.x<=carry+.001 &&
+          (!after || (after.t>landing && after.z===0 && after.x>=carry-.001))){
+        pts.splice(insert,0,{t:landing,x:carry,y:side,z:0});
+        landingIndex=insert;
+      }
+    }
+  }
+  return {pts,landingIndex};
+}
+function interpolate(a,b,t){
+  const u=(t-a.t)/(b.t-a.t);
+  return {t,x:a.x+(b.x-a.x)*u,y:a.y+(b.y-a.y)*u,z:a.z+(b.z-a.z)*u};
+}
+function drawTrace(ctx,pts,landingIndex,alpha){
+  if(pts.length<2)return;
   ctx.save();
-  ctx.lineCap='round';ctx.lineJoin='round';
+  ctx.globalAlpha=alpha;
+  ctx.lineWidth=1.5;
+  ctx.lineCap='round';
+  ctx.lineJoin='round';
   ctx.strokeStyle='#ff7900';
-  ctx.shadowColor='rgba(255,105,0,.72)';
-  ctx.shadowBlur=3.5;
-  for(let i=1;i<projected.length;i++){
-    const p0=projected[i-1],p1=projected[i];
-    const f=i/Math.max(1,projected.length-1);
-    // perspective: slightly thicker/stronger near tee, finer in the distance
-    ctx.globalAlpha=Math.max(.34,alpha*(1-.28*f));
-    ctx.lineWidth=Math.max(.85,Math.min(1.75,(width||1.5)*(1-.42*f)));
-    ctx.beginPath();ctx.moveTo(p0.x,p0.y);ctx.lineTo(p1.x,p1.y);ctx.stroke();
+  let p=project(pts[0]);
+  ctx.beginPath();
+  ctx.moveTo(p.x,p.y);
+  for(let i=1;i<pts.length;i++){
+    if(landingIndex>=0 && i===landingIndex+1){
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(p.x,p.y);
+      ctx.setLineDash([4,3]);
+      ctx.strokeStyle='#ffdf87';
+    }
+    p=project(pts[i]);
+    ctx.lineTo(p.x,p.y);
+  }
+  ctx.stroke();
+  if(landingIndex>=0 && landingIndex<pts.length){
+    const spot=project(pts[landingIndex]);
+    ctx.setLineDash([]);
+    ctx.strokeStyle='#ffe0a0';
+    ctx.beginPath();
+    ctx.ellipse(spot.gx,spot.gy,3.3,2,0,0,Math.PI*2);
+    ctx.stroke();
   }
   ctx.restore();
 }
 function estimateSmash(result){
-  const bs=Math.max(0,n(result.ballSpeed));
-  const carry=Math.max(0,n(result.carry));
-  const total=Math.max(carry,n(result.total));
-  const launch=Math.max(0,n(result.launch));
-  const spin=Math.abs(n(result.backSpin));
-  if(bs<1)return null;
+  const bs=nonNegative(result.ballSpeed), total=nonNegative(result.total);
+  const launch=finite(result.launch), back=finite(result.backSpin);
+  if(bs===null || bs<1 || total===null || launch===null || back===null)return null;
+  const spin=Math.abs(back);
 
   // Distance efficiency from the field-calibrated D2 result.
   const metersPerMps=total/bs;
@@ -5519,71 +5570,68 @@ function estimateSmash(result){
   return Math.max(1.00,Math.min(1.50,smash));
 }
 function renderMetrics(result){
+  const side=finite(result.side), back=finite(result.backSpin);
+  const spinLR=lr(finite(result.sideSpin),0);
+  const estimatedSpin=result.spinSource==='ESTIMATE';
   const smash=estimateSmash(result);
-  setText('d2MetricSide',lr(result.side,1)+'m');
-  setText('d2MetricBall',n(result.ballSpeed).toFixed(1));
-  setText('d2MetricSmash',smash===null?'--':smash.toFixed(2));
-  setText('d2MetricCarry',n(result.carry).toFixed(1));
-  setText('d2MetricTotal',n(result.total).toFixed(1));
-  setText('d2MetricLaunch',n(result.launch).toFixed(1));
-  setText('d2MetricDirection',lr(result.direction,1));
-  setText('d2MetricBack',Math.abs(n(result.backSpin)).toFixed(0));
-  setText('d2MetricSideSpin',spinLR(result.sideSpin));
+  setText('d2MetricSide',side===null?'--':lr(side)+'m');
+  setText('d2MetricBall',decimal(nonNegative(result.ballSpeed)));
+  setText('d2MetricSmash',smash===null?'--':'추정 '+decimal(smash,2));
+  setText('d2MetricCarry',decimal(nonNegative(result.carry)));
+  setText('d2MetricTotal',decimal(nonNegative(result.total)));
+  setText('d2MetricLaunch',decimal(finite(result.launch)));
+  setText('d2MetricDirection',lr(finite(result.direction)));
+  setText('d2MetricBack',back===null?'--':(estimatedSpin?'추정 ':'')+Math.abs(back).toFixed(0));
+  setText('d2MetricSideSpin',(estimatedSpin && spinLR!=='--'?'추정 ':'')+spinLR);
+  const apex=nonNegative(result.apex);
+  setText('d2Apex',apex===null?'-- m':decimal(apex)+' m');
 }
 function render(result){
   renderMetrics(result);
+  const carry=nonNegative(result.carry), total=nonNegative(result.total);
+  if((carry!==null || total!==null) && typeof receiveSV96Shot==='function'){
+    receiveSV96Shot({carry,total,source:'D2-CAL',timestamp:finite(result.timestamp)??Date.now()});
+  }
 
-  const apex=document.getElementById('d2Apex');
-  if(apex)apex.textContent=n(result.apex).toFixed(1)+' m';
-
-  try{
-    if(typeof receiveSV96Shot==='function'){
-      receiveSV96Shot({
-        carry:n(result.carry), total:n(result.total),
-        estimated:false, source:'D2-CAL', timestamp:finite(result.timestamp)||Date.now()
-      });
-    }
-  }catch(e){console.error('D2 shot panel update',e)}
-
+  if(raf)cancelAnimationFrame(raf);
+  raf=0;
+  window.SV_D2_LAST_AT=Date.now();
   const c=document.getElementById('d2FlightCanvas');
   if(!c)return;
   const ctx=c.getContext('2d');
-  const pts=Array.isArray(result.trajectory)?result.trajectory:[];
-  if(!pts.length)return;
-
-  const maxForward=Math.max(300,n(result.total),n(result.carry));
-  if(raf)cancelAnimationFrame(raf);
+  if(!ctx)return;
+  ctx.clearRect(0,0,W,H);
+  drawAimGuide(ctx);
+  const trace=flightTrace(result);
+  if(!trace)return;
+  const {pts,landingIndex}=trace;
   const old=history.slice(-5);
-  const start=performance.now();
-  const trajEndT=Math.max(n(result.flightTime), n(pts[pts.length-1]&&pts[pts.length-1].t));
-  // Near real-time playback so the moving ball is clearly visible during coaching.
-  const duration=Math.max(2400,Math.min(6500,trajEndT*1000));
+  history.push(trace);
+  if(history.length>5)history.shift();
+  const start=performance.now(), end=pts[pts.length-1].t;
+  let last=0;
 
   function frame(now){
     ctx.clearRect(0,0,W,H);
     drawAimGuide(ctx);
-    const fades=[.18,.23,.30,.40,.52];
-    old.forEach((h,i)=>path2(ctx,h.pts,h.maxForward,fades[Math.max(0,5-old.length+i)]*.55,1.05));
-
-    const f=Math.max(0,Math.min(1,(now-start)/duration));
-    const simT=trajEndT*f;
-    let count=2;
-    for(let i=1;i<pts.length;i++){
-      if(n(pts[i].t)<=simT)count=i+1;
-      else break;
+    old.forEach((h,i)=>drawTrace(ctx,h.pts,h.landingIndex,.10+.045*i));
+    const simT=Math.min(end,Math.max(0,(now-start)/1000));
+    while(last+1<pts.length && pts[last+1].t<=simT)last++;
+    const live=pts.slice(0,last+1);
+    if(last+1<pts.length && simT>pts[last].t){
+      live.push(interpolate(pts[last],pts[last+1],simT));
     }
-    count=Math.max(2,Math.min(pts.length,count));
-    const live=pts.slice(0,count);
-    path2(ctx,live,maxForward,1,1.55);
-
-    const q=live[live.length-1],p=project(q,maxForward);
-    const alt=Math.max(0,p.z);
+    drawTrace(ctx,live,last>=landingIndex?landingIndex:-1,1);
+    const current=live[live.length-1], p=project(current);
+    const alt=p.z;
+    const depth=Math.max(0,Math.min(1,current.x/GUIDE_METRES));
+    const ballRadius=5-2*depth;
 
     // Ground shadow: follow the trajectory's ground projection (gx,gy).
     // This makes altitude visible because the airborne ball separates from its shadow.
     const shadowAlpha=Math.max(.24,.72-alt/70);
-    const shadowRX=Math.max(3.4,7.0-alt/18);
-    const shadowRY=Math.max(1.8,3.8-alt/32);
+    const shadowRX=Math.max(2.0,ballRadius*1.4-alt/18);
+    const shadowRY=Math.max(1.0,ballRadius*.76-alt/32);
     ctx.save();
     ctx.globalAlpha=shadowAlpha;
     ctx.fillStyle='rgba(0,0,0,.92)';
@@ -5602,7 +5650,7 @@ function render(result){
     ctx.shadowColor='rgba(255,118,0,.92)';
     ctx.shadowBlur=7;
     ctx.beginPath();
-    ctx.arc(p.x,p.y,5.0,0,Math.PI*2);
+    ctx.arc(p.x,p.y,ballRadius,0,Math.PI*2);
     ctx.fill();
     ctx.stroke();
     ctx.restore();
@@ -5612,18 +5660,14 @@ function render(result){
     ctx.globalAlpha=.9;
     ctx.fillStyle='rgba(255,255,255,.98)';
     ctx.beginPath();
-    ctx.arc(p.x-1.35,p.y-1.35,1.35,0,Math.PI*2);
+    const highlight=ballRadius*.27;
+    ctx.arc(p.x-highlight,p.y-highlight,highlight,0,Math.PI*2);
     ctx.fill();
     ctx.restore();
 
-    if(f<1)raf=requestAnimationFrame(frame);
-    else{
-      history.push({pts,maxForward});
-      if(history.length>5)history.shift();
-    }
+    raf=simT<end ? requestAnimationFrame(frame) : 0;
   }
   raf=requestAnimationFrame(frame);
-  window.SV_D2_LAST_AT=Date.now();
 }
 async function poll(){
   if(busy)return;
@@ -5637,6 +5681,7 @@ async function poll(){
     const d=await r.json();
     window.SV_D2_CONNECTED=true;
 
+    if(!d || typeof d!=='object')return;
     const seq=finite(d.seq), stamp=finite(d.timestamp), key=shotKey(d);
 
     // First successful read is only a baseline: never display an old stored shot as a new shot.
@@ -5645,6 +5690,10 @@ async function poll(){
       lastSeq=seq; lastStamp=stamp; lastKey=key;
       return;
     }
+
+    // The local bridge returns a seq-only heartbeat before it has a shot.
+    if(!['ballSpeed','launch','carry','total','apex','side','backSpin','sideSpin','direction']
+      .some(k=>finite(d[k])!==null) && !Array.isArray(d.trajectory))return;
 
     // Timestamp is authoritative. This survives D2 engine restart where seq resets to 1.
     let isNew=false;
